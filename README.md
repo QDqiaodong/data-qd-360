@@ -71,3 +71,45 @@ non-compliance raises `InvalidCore`; mapping or byte mismatches include
 `evidence mismatch`; nonzero bytes outside the ELF header, program header table and
 referenced payloads include `extra bytes`. When `read_at` is supplied, every file
 byte read is performed through that `pread`-like callback.
+
+## NT_FILE build attribution
+
+`attribute_frames(core, pcs, catalog, *, read_at=None, scratch=None)` attributes
+instruction addresses to the build actually loaded when the core was dumped, even
+when the file-backed pages are not part of any `PT_LOAD` payload. It parses the
+single Linux `NT_FILE` note owned by `CORE` (unknown notes are ignored), honors
+the note's declared page size and page-aligned file offsets, and matches paths by
+their raw bytes. A truncated record or path table, more than one CORE `NT_FILE`
+note (at most 4096 records, descriptor at most 2 MiB) or overlapping mappings
+raises `InvalidCore`. Records with the same raw path whose file-offset-zero
+mapping lands at the same virtual address form one linear load instance. Without
+an `NT_FILE` note every address is `unmapped`.
+
+`catalog` maps a raw path to `(witnesses, builds)`: up to 64 non-overlapping,
+non-empty file byte intervals that never change after loading, and up to 8
+candidate builds `(id, path, symbols)` where the immutable offline build file
+holds up to 4096 non-overlapping `(start, end, name)` function ranges. A
+candidate shorter than its claimed witness range raises `InvalidCore`.
+
+For each instance touched by the up to 8192 input addresses, the core's actually
+captured witness bytes — spanning adjacent `PT_LOAD` entries, partially captured
+ranges or other mappings of the same instance, with genuine zero bytes included —
+are compared against every candidate. Missing payload contributes no evidence,
+and one instance's evidence is never borrowed for another. Fewer than 16 distinct
+captured witness bytes, or several builds matching all evidence, is `unknown`; no
+build matching is `conflict`; a unique match confirms the build. Witness payloads
+are deduplicated by physical offset (at most 32 MiB), each physical byte is read
+at most once via 64 KiB streaming chunks, and `read_at` replaces core reads only.
+
+Each pc returns `(status, id, name, displacement)` in input order:
+
+- `unmapped` — no `NT_FILE` mapping covers the address;
+- `unknown` / `conflict` — build not uniquely established, last three fields `None`;
+- `resolved` — address lies inside a function range, with byte displacement from
+  the function start;
+- `no_symbol` — build confirmed but no function range covers the address; the id
+  is retained and the other fields are `None`.
+
+The ordinary `CoreImage.read` semantics, including its `not captured` result for
+mapped pages omitted from the payload, are unchanged.
+

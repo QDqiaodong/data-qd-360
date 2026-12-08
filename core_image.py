@@ -1509,3 +1509,484 @@ def accept_release(candidate, receipt, *, read_at=None):
         return True
     finally:
         os.close(candidate_fd)
+
+
+# ---------------------------------------------------------------------------
+# NT_FILE build attribution
+# ---------------------------------------------------------------------------
+
+PT_NOTE = 4
+NT_FILE = 0x46494C45
+NTFILE_OWNER = b'CORE\0'
+NTFILE_MAX_RECORDS = 4096
+NTFILE_MAX_DESC = 2 * 1024 * 1024
+ATTRIB_MAX_CATALOG_ENTRIES = 64
+ATTRIB_MAX_WITNESSES = 64
+ATTRIB_MAX_BUILDS = 8
+ATTRIB_MAX_SYMBOLS = 4096
+ATTRIB_MAX_PCS = 8192
+ATTRIB_MIN_EVIDENCE = 16
+ATTRIB_PAYLOAD_LIMIT = 32 * 1024 * 1024
+ATTRIB_READ_CHUNK = 64 * 1024
+
+NOTE_HEADER = struct.Struct('<III')
+NTFILE_HEAD = struct.Struct('<QQ')
+NTFILE_RECORD = struct.Struct('<QQQ')
+
+
+@dataclass(frozen=True)
+class FileMapping:
+    start: int
+    end: int
+    file_offset: int
+    base: int
+    instance: int
+    path: bytes
+
+
+def _parse_attribution_core(fd, length, read_at):
+    """Parse ELF64 headers for attribution, keeping payloads separate from
+    the header table and PT_NOTE file regions."""
+    header = _read_exact(fd, ELF_HEADER_BYTES, 0, read_at)
+    fields = HEADER.unpack(header)
+    (ident, kind, machine, version, _, table, _, _,
+     header_size, entry_size, count, *_) = fields
+    if (ident[:7] != b'\x7fELF\x02\x01\x01' or kind != 4 or version != 1
+            or machine not in (62, 183)):
+        raise InvalidCore('expected a little-endian x86-64 or AArch64 ELF64 core')
+    if header_size != HEADER.size or entry_size != PROGRAM.size or not 1 <= count <= MAX_HEADERS:
+        raise InvalidCore('unsupported program header layout')
+    table_end = table + count * entry_size
+    if table < header_size or table_end > length:
+        raise InvalidCore('program header table outside file')
+    rows = _read_exact(fd, count * entry_size, table, read_at)
+
+    segments = []
+    note_regions = []
+    for p_type, _flags, offset, addr, _paddr, saved, mapped, align in PROGRAM.iter_unpack(rows):
+        if p_type == 1:
+            if saved > mapped or addr + mapped > ADDRESS_SPACE or (saved and offset + saved > length):
+                raise InvalidCore('PT_LOAD outside file or address space')
+            if align > 1 and (align & (align - 1) or offset % align != addr % align):
+                raise InvalidCore('invalid PT_LOAD alignment')
+            if mapped:
+                segments.append(Segment(addr, addr + saved, addr + mapped, offset))
+        elif p_type == PT_NOTE:
+            if offset + saved > length:
+                raise InvalidCore('PT_NOTE outside file')
+            if saved:
+                note_regions.append((offset, offset + saved))
+
+    segments.sort(key=lambda segment: segment.start)
+    if any(right.start < left.end for left, right in zip(segments, segments[1:])):
+        raise InvalidCore('overlapping PT_LOAD mappings')
+
+    table_interval = (table, table_end)
+    for segment in segments:
+        if segment.captured_end <= segment.start:
+            continue
+        payload = (segment.offset,
+                   segment.offset + (segment.captured_end - segment.start))
+        if _intervals_overlap(payload, table_interval):
+            raise InvalidCore('PT_LOAD payload overlaps the program header table')
+        for region in note_regions:
+            if _intervals_overlap(payload, region):
+                raise InvalidCore('PT_LOAD payload overlaps a PT_NOTE region')
+    return segments, note_regions
+
+
+def _parse_nt_file(desc):
+    """Interpret one CORE NT_FILE descriptor using its declared page size."""
+    if len(desc) < NTFILE_HEAD.size or len(desc) > NTFILE_MAX_DESC:
+        raise InvalidCore('NT_FILE descriptor has an invalid size')
+    record_count, page_size = NTFILE_HEAD.unpack_from(desc, 0)
+    if not 1 <= record_count <= NTFILE_MAX_RECORDS:
+        raise InvalidCore('NT_FILE record count out of range')
+    if page_size <= 0 or page_size & (page_size - 1):
+        raise InvalidCore('NT_FILE page size must be a positive power of two')
+
+    records_end = NTFILE_HEAD.size + record_count * NTFILE_RECORD.size
+    if records_end > len(desc):
+        raise InvalidCore('truncated NT_FILE record table')
+    records = []
+    position = NTFILE_HEAD.size
+    for _ in range(record_count):
+        start, end, file_offset = NTFILE_RECORD.unpack_from(desc, position)
+        position += NTFILE_RECORD.size
+        if not (0 <= start < end <= ADDRESS_SPACE):
+            raise InvalidCore('NT_FILE mapping outside the address space')
+        mask = page_size - 1
+        if start & mask or end & mask or file_offset & mask:
+            raise InvalidCore('NT_FILE mapping is not page aligned')
+        if file_offset + (end - start) > ADDRESS_SPACE or start < file_offset:
+            raise InvalidCore('NT_FILE mapping is not a linear load image')
+        records.append((start, end, file_offset))
+
+    paths_blob = desc[records_end:]
+    paths = []
+    cursor = 0
+    while cursor < len(paths_blob):
+        nul = paths_blob.find(b'\0', cursor)
+        if nul < 0:
+            raise InvalidCore('truncated NT_FILE path table')
+        raw_path = paths_blob[cursor:nul]
+        if not raw_path:
+            raise InvalidCore('NT_FILE path table contains an empty path')
+        paths.append(raw_path)
+        cursor = nul + 1
+    if len(paths) != record_count:
+        raise InvalidCore('NT_FILE path table does not match the record count')
+
+    for left, right in zip(sorted(records), sorted(records)[1:]):
+        if right[0] < left[1]:
+            raise InvalidCore('overlapping NT_FILE mappings')
+
+    groups = {}
+    instance_order = []
+    mappings = []
+    for (start, end, file_offset), raw_path in zip(records, paths):
+        base = start - file_offset
+        key = (raw_path, base)
+        ident = groups.get(key)
+        if ident is None:
+            ident = len(instance_order)
+            groups[key] = ident
+            instance_order.append(key)
+        mappings.append(FileMapping(start, end, file_offset, base, ident, raw_path))
+
+    anchored = set()
+    for mapping in mappings:
+        if mapping.file_offset == 0:
+            if mapping.instance in anchored:
+                raise InvalidCore('duplicate NT_FILE zero-offset load anchor')
+            if mapping.start != mapping.base:
+                raise InvalidCore('NT_FILE zero-offset anchor must start at the load base')
+            anchored.add(mapping.instance)
+    if len(anchored) != len(instance_order):
+        raise InvalidCore('NT_FILE load instance is missing a zero-offset anchor')
+
+    mappings.sort(key=lambda mapping: mapping.start)
+    return tuple(instance_order), tuple(mappings)
+
+
+def _parse_core_notes(fd, note_regions, read_at):
+    nt_file = None
+    for region_start, region_end in note_regions:
+        blob = _read_exact(fd, region_end - region_start, region_start, read_at)
+        cursor = 0
+        while cursor < len(blob):
+            if len(blob) - cursor < NOTE_HEADER.size:
+                raise InvalidCore('truncated PT_NOTE entry header')
+            namesz, descsz, ntype = NOTE_HEADER.unpack_from(blob, cursor)
+            cursor += NOTE_HEADER.size
+            name_pad = (4 - namesz % 4) % 4
+            desc_pad = (4 - descsz % 4) % 4
+            entry_end = cursor + namesz + name_pad + descsz + desc_pad
+            if entry_end > len(blob):
+                raise InvalidCore('truncated PT_NOTE entry')
+            name = blob[cursor:cursor + namesz]
+            descriptor = blob[cursor + namesz + name_pad:
+                              cursor + namesz + name_pad + descsz]
+            cursor = entry_end
+            # Unknown notes and NT_FILE notes owned by someone else are ignored.
+            if ntype == NT_FILE and name == NTFILE_OWNER:
+                if nt_file is not None:
+                    raise InvalidCore('at most one CORE NT_FILE note is allowed')
+                nt_file = _parse_nt_file(descriptor)
+    return nt_file
+
+
+def _validate_interval_list(items, limit, *, name, allow_empty=False):
+    if not isinstance(items, (list, tuple)) or (not items and not allow_empty):
+        raise ValueError('%s must be a non-empty list of intervals' % name)
+    if len(items) > limit:
+        raise ValueError('%s may contain at most %d intervals' % (name, limit))
+    intervals = []
+    for item in items:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            raise ValueError('each %s interval must be a (start, end) pair' % name)
+        start, end = item
+        if type(start) is not int or type(end) is not int:
+            raise ValueError('%s interval endpoints must be integers' % name)
+        if not (0 <= start < end <= ADDRESS_SPACE):
+            raise ValueError('%s interval is outside the 64-bit address space' % name)
+        intervals.append((start, end))
+    intervals.sort()
+    for left, right in zip(intervals, intervals[1:]):
+        if right[0] < left[1]:
+            raise ValueError('%s intervals must not overlap' % name)
+    return intervals
+
+
+def _validate_catalog(catalog):
+    if not isinstance(catalog, dict) or len(catalog) > ATTRIB_MAX_CATALOG_ENTRIES:
+        raise ValueError('catalog must contain at most %d path entries'
+                         % ATTRIB_MAX_CATALOG_ENTRIES)
+    validated = {}
+    for raw_path, entry in catalog.items():
+        if not isinstance(raw_path, bytes) or not raw_path:
+            raise ValueError('catalog paths must be non-empty raw byte strings')
+        if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+            raise ValueError('catalog entry must be a (witnesses, builds) pair')
+        witnesses, builds = entry
+        witness_list = _validate_interval_list(
+            witnesses, ATTRIB_MAX_WITNESSES, name='witness', allow_empty=True)
+
+        if not isinstance(builds, (list, tuple)) or len(builds) > ATTRIB_MAX_BUILDS:
+            raise ValueError('each catalog entry lists at most %d builds' % ATTRIB_MAX_BUILDS)
+        build_list = []
+        seen_ids = set()
+        for build in builds:
+            if not isinstance(build, (list, tuple)) or len(build) != 3:
+                raise ValueError('each build must be a (id, path, symbols) triple')
+            build_id, build_path, symbols = build
+            if not isinstance(build_id, str) or not build_id:
+                raise ValueError('build id must be a non-empty string')
+            if build_id in seen_ids:
+                raise ValueError('build id %r is not unique within its catalog entry' % build_id)
+            seen_ids.add(build_id)
+            try:
+                build_path = os.fspath(build_path)
+            except TypeError:
+                raise ValueError('build path must be a filesystem path') from None
+            if not isinstance(symbols, (list, tuple)) or len(symbols) > ATTRIB_MAX_SYMBOLS:
+                raise ValueError('each build lists at most %d symbol ranges' % ATTRIB_MAX_SYMBOLS)
+            symbol_list = []
+            for symbol in symbols:
+                if not isinstance(symbol, (list, tuple)) or len(symbol) != 3:
+                    raise ValueError('each symbol must be a (start, end, name) triple')
+                start, end, symbol_name = symbol
+                if type(start) is not int or type(end) is not int:
+                    raise ValueError('symbol bounds must be integers')
+                if not (0 <= start < end <= ADDRESS_SPACE) or not isinstance(symbol_name, str):
+                    raise ValueError('invalid symbol range')
+                symbol_list.append((start, end, symbol_name))
+            symbol_list.sort()
+            for left, right in zip(symbol_list, symbol_list[1:]):
+                if right[0] < left[1]:
+                    raise ValueError('symbol ranges must not overlap')
+            build_list.append((build_id, build_path, tuple(symbol_list)))
+        validated[raw_path] = (witness_list, tuple(build_list))
+    return validated
+
+
+def _validate_pcs(pcs):
+    try:
+        pc_list = list(pcs)
+    except TypeError:
+        raise ValueError('pcs must be an iterable of 64-bit addresses') from None
+    if len(pc_list) > ATTRIB_MAX_PCS:
+        raise ValueError('at most %d addresses may be attributed at once' % ATTRIB_MAX_PCS)
+    for address in pc_list:
+        if type(address) is not int or not 0 <= address < ADDRESS_SPACE:
+            raise ValueError('each pc must be an unsigned 64-bit integer')
+    return pc_list
+
+
+def _witness_pieces(ident, instance_mappings, witnesses, segments, segment_starts):
+    """Physical core byte ranges that captured this instance's witnesses."""
+    pieces = []
+    ordered = sorted(instance_mappings, key=lambda mapping: mapping.file_offset)
+    for witness_start, witness_end in witnesses:
+        for mapping in ordered:
+            map_end = mapping.file_offset + (mapping.end - mapping.start)
+            file_lo = max(witness_start, mapping.file_offset)
+            file_hi = min(witness_end, map_end)
+            if file_lo >= file_hi:
+                continue
+            va_lo = mapping.start + (file_lo - mapping.file_offset)
+            va_hi = mapping.start + (file_hi - mapping.file_offset)
+            cursor = va_lo
+            while cursor < va_hi:
+                index = bisect.bisect_right(segment_starts, cursor) - 1
+                if index < 0 or cursor < segments[index].start or cursor >= segments[index].end:
+                    # Gap between PT_LOAD entries: no evidence here, but an
+                    # adjacent later segment may still capture the remainder.
+                    next_index = max(0, index + 1)
+                    if next_index >= len(segments) or segments[next_index].start >= va_hi:
+                        break
+                    cursor = segments[next_index].start
+                    continue
+                segment = segments[index]
+                captured_hi = min(va_hi, segment.captured_end)
+                if cursor < captured_hi:
+                    physical = segment.offset + (cursor - segment.start)
+                    file_cursor = mapping.file_offset + (cursor - mapping.start)
+                    pieces.append((physical, physical + (captured_hi - cursor),
+                                   ident, file_cursor,
+                                   file_cursor + (captured_hi - cursor)))
+                    cursor = captured_hi
+                else:
+                    # Mapped but not captured in this segment; try the next one.
+                    next_index = index + 1
+                    if next_index >= len(segments) or segments[next_index].start >= va_hi:
+                        break
+                    cursor = segments[next_index].start
+    return pieces
+
+
+def attribute_frames(core, pcs, catalog, *, read_at=None, scratch=None):
+    """Attribute instruction addresses to the loaded build and function.
+
+    The build behind each NT_FILE load instance is confirmed by comparing the
+    core's actually captured witness bytes against every offline candidate.
+    Returns ``(status, id, name, displacement)`` per input pc, in order.
+    """
+    if read_at is not None and not callable(read_at):
+        raise ValueError('read_at must be callable')
+    if scratch is not None and (not isinstance(scratch, str) or not osp.isdir(scratch)):
+        raise ValueError('scratch must be an existing directory')
+    pc_list = _validate_pcs(pcs)
+    catalog_table = _validate_catalog(catalog)
+
+    core_fd = os.open(os.fspath(core), os.O_RDONLY)
+    build_fds = {}
+    try:
+        length = os.fstat(core_fd).st_size
+        segments, note_regions = _parse_attribution_core(core_fd, length, read_at)
+        nt_file = _parse_core_notes(core_fd, note_regions, read_at)
+        if nt_file is None:
+            return [('unmapped', None, None, None) for _ in pc_list]
+        _instance_keys, mappings = nt_file
+        mapping_starts = tuple(mapping.start for mapping in mappings)
+        segment_starts = tuple(segment.start for segment in segments)
+
+        def mapping_for(address):
+            index = bisect.bisect_right(mapping_starts, address) - 1
+            if index < 0 or address >= mappings[index].end:
+                return None
+            return mappings[index]
+
+        involved = {}
+        pc_mappings = []
+        for address in pc_list:
+            mapping = mapping_for(address)
+            pc_mappings.append(mapping)
+            if mapping is not None and mapping.instance not in involved:
+                involved[mapping.instance] = mapping
+
+        # Plan every physical byte read needed for witness comparison.
+        pieces = []
+        evidence_bytes = {}
+        candidates = {}
+        for ident, anchor in involved.items():
+            path = anchor.path
+            base = anchor.base
+            entry = catalog_table.get(path)
+            if entry is None or not entry[1]:
+                evidence_bytes[ident] = 0
+                continue
+            witnesses, builds = entry
+            instance_mappings = [m for m in mappings if m.instance == ident]
+            instance_pieces = _witness_pieces(
+                ident, instance_mappings, witnesses,
+                segments, segment_starts)
+            evidence_bytes[ident] = sum(end - start for start, end, *_ in instance_pieces)
+            pieces.extend(instance_pieces)
+
+            build_entries = []
+            witness_end = max((end for _, end in witnesses), default=0)
+            for build_id, build_path, symbol_list in builds:
+                build_fd = build_fds.get(build_path)
+                if build_fd is None:
+                    try:
+                        build_fd = os.open(build_path, os.O_RDONLY)
+                    except OSError as exc:
+                        raise InvalidCore('cannot open candidate build %r: %s'
+                                          % (build_path, exc)) from None
+                    build_fds[build_path] = build_fd
+                try:
+                    build_size = os.fstat(build_fd).st_size
+                except OSError as exc:
+                    raise InvalidCore('cannot stat candidate build %r: %s'
+                                      % (build_path, exc)) from None
+                if build_size < witness_end:
+                    raise InvalidCore(
+                        'candidate build %r does not cover its claimed witness range'
+                        % build_path)
+                build_entries.append((build_id, build_path, symbol_list, build_fd))
+            candidates[ident] = build_entries
+
+        plan = _merge_intervals((start, end) for start, end, *_ in pieces)
+        if sum(end - start for start, end in plan) > ATTRIB_PAYLOAD_LIMIT:
+            raise InvalidCore('deduplicated witness payload exceeds 32 MiB')
+
+        alive = {ident: set(range(len(candidates[ident])))
+                 for ident in candidates}
+        pieces.sort(key=lambda piece: piece[0])
+        piece_cursor = 0
+        for plan_start, plan_end in plan:
+            position = plan_start
+            while position < plan_end:
+                chunk_end = min(plan_end, position + ATTRIB_READ_CHUNK)
+                core_chunk = _read_exact(
+                    core_fd, chunk_end - position, position, read_at)
+                while (piece_cursor < len(pieces)
+                       and pieces[piece_cursor][1] <= position):
+                    piece_cursor += 1
+                scan = piece_cursor
+                while scan < len(pieces) and pieces[scan][0] < chunk_end:
+                    phys0, phys1, ident, file0, file1 = pieces[scan]
+                    overlap_lo = max(position, phys0)
+                    overlap_hi = min(chunk_end, phys1)
+                    if overlap_lo < overlap_hi:
+                        core_slice = core_chunk[overlap_lo - position:
+                                                overlap_hi - position]
+                        build_lo = file0 + (overlap_lo - phys0)
+                        length_here = overlap_hi - overlap_lo
+                        for build_index in tuple(alive.get(ident, ())):
+                            build_fd = candidates[ident][build_index][3]
+                            try:
+                                candidate_chunk = os.pread(
+                                    build_fd, length_here, build_lo)
+                            except OSError as exc:
+                                raise InvalidCore('candidate build read failed: %s'
+                                                  % exc) from None
+                            if len(candidate_chunk) != length_here:
+                                raise InvalidCore('short read from candidate build')
+                            if candidate_chunk != core_slice:
+                                alive[ident].discard(build_index)
+                    scan += 1
+                position = chunk_end
+
+        decisions = {}
+        for ident in involved:
+            if ident not in candidates:
+                decisions[ident] = ('unknown', None)
+                continue
+            if evidence_bytes[ident] < ATTRIB_MIN_EVIDENCE:
+                decisions[ident] = ('unknown', None)
+                continue
+            matching = alive[ident]
+            if not matching:
+                decisions[ident] = ('conflict', None)
+            elif len(matching) > 1:
+                decisions[ident] = ('unknown', None)
+            else:
+                decisions[ident] = ('resolved', candidates[ident][next(iter(matching))])
+
+        results = []
+        for address, mapping in zip(pc_list, pc_mappings):
+            if mapping is None:
+                results.append(('unmapped', None, None, None))
+                continue
+            status, build = decisions[mapping.instance]
+            if build is None:
+                results.append((status, None, None, None))
+                continue
+            build_id, _build_path, symbol_list, _build_fd = build
+            # Linear load: file position of a VA is VA minus the load base
+            # (the virtual address where file offset zero was mapped).
+            file_offset = address - mapping.base
+            symbol_starts = [start for start, _end, _name in symbol_list]
+            symbol_index = bisect.bisect_right(symbol_starts, file_offset) - 1
+            if symbol_index >= 0 and symbol_list[symbol_index][1] > file_offset:
+                start, _end, name = symbol_list[symbol_index]
+                results.append(('resolved', build_id, name, file_offset - start))
+            else:
+                results.append(('no_symbol', build_id, None, None))
+        return results
+    finally:
+        for build_fd in build_fds.values():
+            os.close(build_fd)
+        os.close(core_fd)
