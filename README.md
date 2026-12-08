@@ -46,3 +46,28 @@ python3 -B demo.py
 ```
 
 The demo reads `b'AB\x00DEFGH'` at `0x1000`, reports `not captured` at `0x1008` and `unmapped` at `0x100c`.
+
+## Redacted external releases
+
+`prepare_release(source, destination, blocked, *, read_at=None)` creates an
+atomic, standalone ELF64 core for external analysis and returns a JSON-serializable
+receipt. `blocked` is an iterable of at most 256 page-aligned half-open virtual
+intervals. A blocked page removes the corresponding source file bytes from the
+deduplicated physical payload; every virtual alias of those bytes is represented
+as a mapped but `not captured` range. Other captured bytes, including zero bytes,
+are copied unchanged, and the original source is opened read-only.
+
+The release uses only zeroed candidate metadata (`e_entry`, `e_flags`,
+`p_flags`, `p_paddr`, and ELF ident bytes after `e_version`), no section header
+table, and at most 4096 `PT_LOAD` headers. Publication writes a temporary file in
+the destination directory and atomically renames it over the destination; an
+error removes the temporary file and leaves an existing destination intact.
+
+`accept_release(candidate, receipt, *, read_at=None)` verifies the machine type,
+exact normalized mapping/capture coverage and SHA-256 page evidence without the
+source file. It accepts reordered or page-split program headers, changed physical
+offsets, shared or duplicated payload storage, and sparse files. Structural
+non-compliance raises `InvalidCore`; mapping or byte mismatches include
+`evidence mismatch`; nonzero bytes outside the ELF header, program header table and
+referenced payloads include `extra bytes`. When `read_at` is supplied, every file
+byte read is performed through that `pread`-like callback.

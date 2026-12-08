@@ -6,13 +6,16 @@ directory, with crash-safe revisions (generations) and named pinned views.
 """
 import bisect
 from dataclasses import dataclass
+import errno
 import fcntl
+import hashlib
 import json
 import os
 from os import path as osp
 import re
 import stat
 import struct
+import tempfile
 
 HEADER = struct.Struct('<16sHHIQQQIHHHHHH')
 PROGRAM = struct.Struct('<IIQQQQQQ')
@@ -655,3 +658,854 @@ class CaptureStore:
 
     def __exit__(self, *exc):
         self.close()
+
+
+# ---------------------------------------------------------------------------
+# Redacted release packages and receipt-based candidate acceptance
+# ---------------------------------------------------------------------------
+
+RELEASE_FORMAT = 'core-image-release-receipt/1'
+RELEASE_VERSION = 1
+RELEASE_IO_CHUNK = 128 * 1024
+RELEASE_EXTRA_DATA_LIMIT = 2 * 1024 * 1024
+RELEASE_SOURCE_DEDUP_LIMIT = 32 * 1024 * 1024
+RELEASE_VA_CAPTURE_LIMIT = 128 * 1024 * 1024
+RELEASE_BLOCKED_LIMIT = 256
+
+ELF_HEADER_BYTES = HEADER.size
+ZERO_IDENT_TAIL = b'\0' * 9
+
+
+@dataclass(frozen=True)
+class ReleaseLoad:
+    flags: int
+    offset: int
+    vaddr: int
+    paddr: int
+    filesz: int
+    memsz: int
+    align: int
+
+
+def _merge_intervals(intervals):
+    """Merge half-open intervals. Adjacent intervals are also unioned."""
+    ordered = sorted((int(start), int(end)) for start, end in intervals if end > start)
+    merged = []
+    for start, end in ordered:
+        if not merged or start > merged[-1][1]:
+            merged.append([start, end])
+        elif end > merged[-1][1]:
+            merged[-1][1] = end
+    return [(start, end) for start, end in merged]
+
+
+def _subtract_intervals(base, cuts):
+    """Return ``base - union(cuts)`` for disjoint, sorted base intervals."""
+    result = []
+    for base_start, base_end in base:
+        cursor = base_start
+        for cut_start, cut_end in cuts:
+            if cut_end <= cursor:
+                continue
+            if cut_start >= base_end:
+                break
+            if cut_start > cursor:
+                result.append((cursor, min(cut_start, base_end)))
+            cursor = max(cursor, cut_end)
+            if cursor >= base_end:
+                break
+        if cursor < base_end:
+            result.append((cursor, base_end))
+    return result
+
+
+def _intervals_overlap(left, right):
+    return max(left[0], right[0]) < min(left[1], right[1])
+
+
+def _read_exact(fd, size, offset, read_at=None):
+    """Read exactly ``size`` bytes, always through ``read_at`` when supplied."""
+    if type(size) is not int or size < 0 or type(offset) is not int or offset < 0:
+        raise ValueError('invalid file read range')
+    if size == 0:
+        return b''
+    if read_at is None:
+        data = os.pread(fd, size, offset)
+        if len(data) != size:
+            raise InvalidCore('truncated ELF file')
+        return bytes(data)
+
+    chunks = []
+    wanted = size
+    position = offset
+    while wanted:
+        chunk = read_at(fd, wanted, position)
+        if isinstance(chunk, memoryview):
+            chunk = chunk.tobytes()
+        elif isinstance(chunk, bytearray):
+            chunk = bytes(chunk)
+        elif not isinstance(chunk, bytes):
+            raise InvalidCore('read_at must return bytes-like data')
+        if not chunk:
+            raise InvalidCore('truncated ELF file')
+        if len(chunk) > wanted:
+            chunk = chunk[:wanted]
+        chunks.append(chunk)
+        consumed = len(chunk)
+        wanted -= consumed
+        position += consumed
+    return b''.join(chunks)
+
+
+def _write_all(fd, data, offset):
+    view = memoryview(data)
+    while view:
+        written = os.pwrite(fd, view, offset)
+        if written <= 0:
+            raise OSError('short write to release artifact')
+        view = view[written:]
+        offset += written
+
+
+def _fsync_directory(path):
+    directory_fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory_fd)
+    finally:
+        os.close(directory_fd)
+
+
+def _validate_blocked(blocked):
+    try:
+        items = list(blocked)
+    except TypeError:
+        raise ValueError('blocked must be an iterable of (start, end) intervals') from None
+    if len(items) > RELEASE_BLOCKED_LIMIT:
+        raise ValueError('blocked may contain at most %d intervals' % RELEASE_BLOCKED_LIMIT)
+
+    intervals = []
+    for item in items:
+        if not isinstance(item, (tuple, list)) or len(item) != 2:
+            raise ValueError('each blocked interval must be a (start, end) pair')
+        start, end = item
+        if type(start) is not int or type(end) is not int:
+            raise ValueError('blocked interval endpoints must be integers')
+        if not (0 <= start < end <= ADDRESS_SPACE):
+            raise ValueError('blocked interval is outside the 64-bit address space')
+        if start & PAGE_MASK or end & PAGE_MASK:
+            raise ValueError('blocked interval endpoints must be page aligned')
+        intervals.append((start, end))
+    return intervals
+
+
+def _parse_release_header(header, length):
+    if len(header) != ELF_HEADER_BYTES:
+        raise InvalidCore('truncated ELF64 header')
+    (ident, kind, machine, version, entry, phoff, shoff, flags,
+     ehsize, phentsize, phnum, shentsize, shnum, shstrndx) = HEADER.unpack(header)
+
+    if ident[:7] != b'\x7fELF\x02\x01\x01':
+        raise InvalidCore('expected a little-endian ELF64 core')
+    if kind != 4 or version != 1 or machine not in (62, 183):
+        raise InvalidCore('expected a little-endian x86-64 or AArch64 ELF64 core')
+    if ehsize != ELF_HEADER_BYTES or phentsize != PROGRAM.size:
+        raise InvalidCore('unsupported ELF64 header layout')
+    if not 1 <= phnum <= MAX_HEADERS:
+        raise InvalidCore('program header count must be between 1 and %d' % MAX_HEADERS)
+    table_end = phoff + phnum * PROGRAM.size
+    if phoff < ELF_HEADER_BYTES or table_end > length:
+        raise InvalidCore('program header table outside file')
+
+    return {
+        'ident': ident,
+        'kind': kind,
+        'machine': machine,
+        'version': version,
+        'entry': entry,
+        'phoff': phoff,
+        'shoff': shoff,
+        'flags': flags,
+        'ehsize': ehsize,
+        'phentsize': phentsize,
+        'phnum': phnum,
+        'shentsize': shentsize,
+        'shnum': shnum,
+        'shstrndx': shstrndx,
+        'table_end': table_end,
+    }
+
+
+def _ensure_loads_nonoverlapping(loads):
+    ordered = sorted(loads, key=lambda load: load.vaddr)
+    for left, right in zip(ordered, ordered[1:]):
+        if right.vaddr < left.vaddr + left.memsz:
+            raise InvalidCore('overlapping PT_LOAD mappings')
+
+
+def _parse_release_loads(table, length, *, strict_candidate=False, check_overlap=True):
+    loads = []
+    for row in PROGRAM.iter_unpack(table):
+        (p_type, p_flags, p_offset, p_vaddr, p_paddr,
+         p_filesz, p_memsz, p_align) = row
+        if p_type != 1:
+            if strict_candidate:
+                raise InvalidCore('candidate program header table may contain only PT_LOAD')
+            continue
+
+        if p_filesz > p_memsz:
+            raise InvalidCore('PT_LOAD p_filesz exceeds p_memsz')
+        if p_vaddr + p_memsz > ADDRESS_SPACE:
+            raise InvalidCore('PT_LOAD virtual range outside address space')
+        if p_filesz and p_offset + p_filesz > length:
+            raise InvalidCore('PT_LOAD outside file')
+        if p_align > 1 and (p_align & (p_align - 1) or
+                            p_offset % p_align != p_vaddr % p_align):
+            raise InvalidCore('invalid PT_LOAD alignment')
+
+        if strict_candidate:
+            if p_flags != 0:
+                raise InvalidCore('candidate PT_LOAD p_flags must be zero')
+            if p_paddr != 0:
+                raise InvalidCore('candidate PT_LOAD p_paddr must be zero')
+            if p_align and (p_align & (p_align - 1)):
+                raise InvalidCore('invalid PT_LOAD p_align')
+
+        if p_memsz:
+            loads.append(ReleaseLoad(p_flags, p_offset, p_vaddr, p_paddr,
+                                      p_filesz, p_memsz, p_align))
+
+    loads.sort(key=lambda load: load.vaddr)
+    if check_overlap:
+        _ensure_loads_nonoverlapping(loads)
+    return loads
+
+
+def _coerce_receipt(receipt):
+    if isinstance(receipt, dict):
+        credential = receipt
+    elif isinstance(receipt, os.PathLike):
+        with open(receipt, 'rb') as handle:
+            credential = json.load(handle)
+    elif isinstance(receipt, str):
+        try:
+            credential = json.loads(receipt)
+        except json.JSONDecodeError:
+            with open(receipt, encoding='utf-8') as handle:
+                credential = json.load(handle)
+    elif isinstance(receipt, (bytes, bytearray)):
+        credential = json.loads(bytes(receipt).decode('utf-8'))
+    elif hasattr(receipt, 'read'):
+        credential = json.load(receipt)
+    else:
+        raise InvalidCore('invalid release receipt')
+    if not isinstance(credential, dict):
+        raise InvalidCore('invalid release receipt')
+    return credential
+
+
+def _receipt_interval_list(credential, key):
+    value = credential.get(key)
+    if not isinstance(value, list):
+        raise InvalidCore('invalid release receipt: missing %s' % key)
+    intervals = []
+    for item in value:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            raise InvalidCore('invalid release receipt: bad %s interval' % key)
+        start, end = item
+        if type(start) is not int or type(end) is not int or not (0 <= start < end <= ADDRESS_SPACE):
+            raise InvalidCore('invalid release receipt: bad %s bounds' % key)
+        intervals.append((start, end))
+    return _merge_intervals(intervals)
+
+
+def _validate_receipt(credential):
+    if credential.get('format') != RELEASE_FORMAT or credential.get('version') != RELEASE_VERSION:
+        raise InvalidCore('unsupported release receipt format')
+    machine = credential.get('machine')
+    if machine not in (62, 183):
+        raise InvalidCore('invalid release receipt machine type')
+
+    mapped = _receipt_interval_list(credential, 'mapped')
+
+    evidence = []
+    if 'pages' in credential:
+        # Compact page evidence: [virtual_start, sha256, virtual_start, ...].
+        raw_pages = credential.get('pages')
+        page_size = credential.get('page_size', PAGE_SIZE)
+        if (not isinstance(raw_pages, list) or len(raw_pages) % 2 != 0 or
+                type(page_size) is not int or page_size <= 0):
+            raise InvalidCore('invalid release receipt page evidence')
+        for index in range(0, len(raw_pages), 2):
+            start, digest = raw_pages[index], raw_pages[index + 1]
+            end = start + page_size
+            if (type(start) is not int or not (0 <= start < end <= ADDRESS_SPACE) or
+                    not isinstance(digest, str) or len(digest) != 64 or
+                    any(ch not in '0123456789abcdef' for ch in digest)):
+                raise InvalidCore('invalid release receipt page evidence')
+            evidence.append((start, end, digest))
+    else:
+        raw_evidence = credential.get('captured')
+        if not isinstance(raw_evidence, list):
+            raise InvalidCore('invalid release receipt: missing captured evidence')
+        for item in raw_evidence:
+            if isinstance(item, dict):
+                start, end = item.get('start'), item.get('end')
+                digest = item.get('sha256')
+            elif isinstance(item, (list, tuple)) and len(item) == 3:
+                start, end, digest = item
+            else:
+                raise InvalidCore('invalid release receipt evidence')
+            if (type(start) is not int or type(end) is not int or
+                    not (0 <= start < end <= ADDRESS_SPACE) or
+                    not isinstance(digest, str) or len(digest) != 64 or
+                    any(ch not in '0123456789abcdef' for ch in digest)):
+                raise InvalidCore('invalid release receipt evidence')
+            evidence.append((start, end, digest))
+
+    captured_union = _merge_intervals((start, end) for start, end, _ in evidence)
+    for start, end in captured_union:
+        if not any(ms <= start and end <= me for ms, me in mapped):
+            raise InvalidCore('release receipt captured range outside mapping')
+    return machine, mapped, evidence, captured_union
+
+
+def _data_extents(fd, size):
+    """Yield filesystem-allocated data extents using sparse-file seek semantics."""
+    position = 0
+    while position < size:
+        try:
+            data_start = os.lseek(fd, position, os.SEEK_DATA)
+        except OSError as exc:
+            if exc.errno == errno.ENXIO:
+                return
+            raise
+        if data_start >= size:
+            return
+        try:
+            hole_start = os.lseek(fd, data_start, os.SEEK_HOLE)
+        except OSError:
+            hole_start = size
+        if hole_start <= data_start:
+            hole_start = size
+        extent_end = min(hole_start, size)
+        yield data_start, extent_end
+        position = extent_end
+
+
+def _verify_candidate_bytes(fd, captured_segments, evidence, read_at):
+    segments = sorted(captured_segments, key=lambda load: load.vaddr)
+    starts = [segment.vaddr for segment in segments]
+
+    # The release contract is page aligned.  Verify each distinct candidate
+    # physical page-range once and compare it with every virtual page mapped to
+    # it; this keeps shared aliases well below the two-reads-per-byte budget.
+    page_evidence = all(end - start == PAGE_SIZE for start, end, _ in evidence)
+    if page_evidence:
+        physical_groups = {}
+        for evidence_index, (start, end, _expected_digest) in enumerate(evidence):
+            index = bisect.bisect_right(starts, start) - 1
+            if index < 0:
+                raise InvalidCore('evidence mismatch: virtual range is not captured')
+            segment = segments[index]
+            captured_end = segment.vaddr + segment.filesz
+            if start < segment.vaddr or end > captured_end:
+                # A candidate split inside an evidence page needs ordered,
+                # byte-stream verification below.
+                page_evidence = False
+                break
+            physical_start = segment.offset + (start - segment.vaddr)
+            physical_key = (physical_start, physical_start + PAGE_SIZE)
+            physical_groups.setdefault(physical_key, []).append(evidence_index)
+
+        if page_evidence:
+            for (physical_start, physical_end), evidence_indexes in physical_groups.items():
+                data = _read_exact(
+                    fd, physical_end - physical_start, physical_start, read_at)
+                digest = hashlib.sha256(data).hexdigest()
+                for evidence_index in evidence_indexes:
+                    expected = evidence[evidence_index][2]
+                    if digest != expected:
+                        start, end, _ = evidence[evidence_index]
+                        raise InvalidCore(
+                            'evidence mismatch: actual bytes differ for virtual '
+                            'page 0x%x..0x%x' % (start, end))
+            return
+
+    for start, end, expected_digest in sorted(evidence, key=lambda item: item[0]):
+        digest = hashlib.sha256()
+        position = start
+
+        while position < end:
+            index = bisect.bisect_right(starts, position) - 1
+            if index < 0:
+                raise InvalidCore('evidence mismatch: virtual range is not captured')
+            segment = segments[index]
+            captured_end = segment.vaddr + segment.filesz
+            if position < segment.vaddr or position >= captured_end:
+                raise InvalidCore('evidence mismatch: virtual coverage differs from receipt')
+
+            chunk_size = min(RELEASE_IO_CHUNK, end - position, captured_end - position)
+            if chunk_size <= 0:
+                raise InvalidCore('evidence mismatch: invalid captured range')
+            file_offset = segment.offset + (position - segment.vaddr)
+            data = _read_exact(fd, chunk_size, file_offset, read_at)
+            digest.update(data)
+            position += len(data)
+
+        if digest.hexdigest() != expected_digest:
+            raise InvalidCore(
+                'evidence mismatch: actual bytes differ for virtual range '
+                '0x%x..0x%x' % (start, end))
+
+
+def _scan_candidate_extra_bytes(fd, size, allowed_intervals, read_at):
+    allowed = _merge_intervals(allowed_intervals)
+    extra_parts = []
+    reported_extra = 0
+
+    # Sparse holes are zero by filesystem semantics and are not read.  Only
+    # allocated extents outside the three permitted physical regions are
+    # inspected; the aggregate inspected length is bounded by the 2 MiB quota.
+    for extent_start, extent_end in _data_extents(fd, size):
+        for part_start, part_end in _subtract_intervals(
+                [(extent_start, extent_end)], allowed):
+            part_length = part_end - part_start
+            if reported_extra + part_length > RELEASE_EXTRA_DATA_LIMIT:
+                raise InvalidCore(
+                    'candidate reports more than 2 MiB of data outside the ELF '
+                    'header, program header table and payload regions')
+            reported_extra += part_length
+            extra_parts.append((part_start, part_end))
+
+    for part_start, part_end in extra_parts:
+        position = part_start
+        while position < part_end:
+            chunk_size = min(RELEASE_IO_CHUNK, part_end - position)
+            data = _read_exact(fd, chunk_size, position, read_at)
+            for index, byte in enumerate(data):
+                if byte != 0:
+                    raise InvalidCore(
+                        'extra bytes: nonzero byte at file offset 0x%x outside '
+                        'the permitted ELF regions' % (position + index))
+            position += len(data)
+
+
+def prepare_release(source, destination, blocked, *, read_at=None):
+    """Create an atomic, redacted ELF64 release core and its receipt.
+
+    The source file is only read through ``read_at`` when supplied.  Physical
+    payload bytes selected by a blocked virtual page are removed from every
+    virtual mapping that references the same source file bytes.
+    """
+    if read_at is not None and not callable(read_at):
+        raise ValueError('read_at must be callable')
+
+    blocked_intervals = _validate_blocked(blocked)
+    source_path = os.fspath(source)
+    destination_path = os.fspath(destination)
+    parent = osp.dirname(osp.abspath(destination_path))
+
+    source_fd = os.open(source_path, os.O_RDONLY)
+    output_fd = -1
+    temporary_path = None
+    try:
+        source_stat = os.fstat(source_fd)
+        source_size = source_stat.st_size
+        if source_size > (1 << 32):
+            raise InvalidCore('source core logical size exceeds the 4 GiB limit')
+        try:
+            destination_stat = os.stat(destination_path)
+        except FileNotFoundError:
+            destination_stat = None
+        if destination_stat is not None and (
+                destination_stat.st_dev, destination_stat.st_ino) == (
+                source_stat.st_dev, source_stat.st_ino):
+            raise ValueError('release destination must not be the immutable source file')
+
+        header = _read_exact(source_fd, ELF_HEADER_BYTES, 0, read_at)
+        source_header = _parse_release_header(header, source_size)
+        table_bytes = _read_exact(
+            source_fd, source_header['phnum'] * PROGRAM.size,
+            source_header['phoff'], read_at)
+        loads = _parse_release_loads(table_bytes, source_size)
+
+        table_interval = (source_header['phoff'], source_header['table_end'])
+        for load in loads:
+            if load.filesz:
+                payload_interval = (load.offset, load.offset + load.filesz)
+                if (_intervals_overlap(payload_interval, (0, ELF_HEADER_BYTES)) or
+                        _intervals_overlap(payload_interval, table_interval)):
+                    raise InvalidCore(
+                        'source PT_LOAD payload physically overlaps the ELF '
+                        'header or program header table')
+
+        physical_references = [
+            (load.offset, load.offset + load.filesz)
+            for load in loads if load.filesz
+        ]
+        physical_union = _merge_intervals(physical_references)
+        deduplicated_payload_bytes = sum(end - start for start, end in physical_union)
+        if deduplicated_payload_bytes > RELEASE_SOURCE_DEDUP_LIMIT:
+            raise InvalidCore('deduplicated source payload exceeds 32 MiB')
+        virtual_payload_bytes = sum(load.filesz for load in loads)
+        if virtual_payload_bytes > RELEASE_VA_CAPTURE_LIMIT:
+            raise InvalidCore('virtual captured payload exceeds 128 MiB')
+
+        blocked_union = _merge_intervals(blocked_intervals)
+
+        # Map blocked virtual-page hits to exact source file byte ranges.
+        # These ranges are never read or hashed.
+        forbidden_physical = []
+        for load in loads:
+            if not load.filesz:
+                continue
+            captured_virtual_end = load.vaddr + load.filesz
+            for blocked_start, blocked_end in blocked_union:
+                hit_virtual_start = max(load.vaddr, blocked_start)
+                hit_virtual_end = min(captured_virtual_end, blocked_end)
+                if hit_virtual_start < hit_virtual_end:
+                    forbidden_physical.append((
+                        load.offset + (hit_virtual_start - load.vaddr),
+                        load.offset + (hit_virtual_end - load.vaddr)))
+        forbidden_union = _merge_intervals(forbidden_physical)
+        allowed_physical = _subtract_intervals(physical_union, forbidden_union)
+
+        canonical_payloads = []
+        for canonical_id, (payload_start, payload_end) in enumerate(allowed_physical):
+            canonical_payloads.append({
+                'id': canonical_id,
+                'start': payload_start,
+                'end': payload_end,
+                'length': payload_end - payload_start,
+                'dest_offset': 0,
+                'atoms': [],
+                'digest': None,
+            })
+        canonical_starts = [payload['start'] for payload in canonical_payloads]
+
+        # The stated production fixture uses page-aligned VA/offset/length.
+        # Keep page alignment for the artifact; byte-granular inputs still work
+        # by using p_align=1, which is valid ELF alignment.
+        page_aligned_plan = all(
+            load.filesz == 0 or (
+                load.vaddr & PAGE_MASK == 0 and
+                load.offset & PAGE_MASK == 0 and
+                load.filesz & PAGE_MASK == 0
+            )
+            for load in loads
+        )
+
+        fragments = []
+        evidence_atoms = []
+        for load in loads:
+            mapped_end = load.vaddr + load.memsz
+            if load.filesz:
+                source_span = [(load.offset, load.offset + load.filesz)]
+                allowed_chunks = _subtract_intervals(source_span, forbidden_union)
+            else:
+                allowed_chunks = []
+
+            cursor = load.vaddr
+            for source_start, source_end in allowed_chunks:
+                virtual_start = load.vaddr + (source_start - load.offset)
+                virtual_end = load.vaddr + (source_end - load.offset)
+                canonical_index = bisect.bisect_right(canonical_starts, source_start) - 1
+                if (canonical_index < 0 or
+                        source_end > canonical_payloads[canonical_index]['end']):
+                    raise InvalidCore('internal release payload mapping error')
+
+                atom = {
+                    'start': virtual_start,
+                    'end': virtual_end,
+                    'canonical': canonical_index,
+                    'source_start': source_start,
+                    'source_end': source_end,
+                    'hasher': None if page_aligned_plan else hashlib.sha256(),
+                    'digest': None,
+                }
+                evidence_atoms.append(atom)
+                canonical_payloads[canonical_index]['atoms'].append(atom)
+
+                if cursor < virtual_start:
+                    fragments.append({
+                        'start': cursor, 'end': virtual_start,
+                        'filesz': 0, 'offset': 0,
+                    })
+                fragments.append({
+                    'start': virtual_start, 'end': virtual_end,
+                    'filesz': virtual_end - virtual_start,
+                    'offset': 0, 'atom': atom,
+                })
+                cursor = virtual_end
+
+            if cursor < mapped_end:
+                fragments.append({
+                    'start': cursor, 'end': mapped_end,
+                    'filesz': 0, 'offset': 0,
+                })
+
+        if not fragments:
+            raise InvalidCore('source core has no PT_LOAD mapping to release')
+        if len(fragments) > MAX_HEADERS:
+            raise InvalidCore(
+                'redacted release requires %d PT_LOAD headers; baseline limit is %d'
+                % (len(fragments), MAX_HEADERS))
+
+        program_count = len(fragments)
+        table_offset = ELF_HEADER_BYTES
+        table_end = table_offset + program_count * PROGRAM.size
+
+        if canonical_payloads:
+            if page_aligned_plan:
+                payload_cursor = (table_end + PAGE_MASK) & ~PAGE_MASK
+                output_align = PAGE_SIZE
+            else:
+                payload_cursor = table_end
+                output_align = 1
+            for payload in canonical_payloads:
+                payload['dest_offset'] = payload_cursor
+                payload_cursor += payload['length']
+            artifact_size = payload_cursor
+        else:
+            output_align = PAGE_SIZE if page_aligned_plan else 1
+            artifact_size = table_end
+
+        for fragment in fragments:
+            if fragment['filesz']:
+                atom = fragment['atom']
+                payload = canonical_payloads[atom['canonical']]
+                fragment['offset'] = (
+                    payload['dest_offset'] +
+                    atom['source_start'] - payload['start']
+                )
+
+        # Copy/hash streaming visits source offsets in order; sort the alias
+        # tasks attached to each deduplicated physical extent.
+        for payload in canonical_payloads:
+            payload['atoms'].sort(key=lambda atom: (atom['source_start'],
+                                                     atom['source_end']))
+
+        output_header = bytearray(ELF_HEADER_BYTES)
+        output_header[:16] = b'\x7fELF\x02\x01\x01' + ZERO_IDENT_TAIL
+        struct.pack_into('<HHI', output_header, 16, 4, source_header['machine'], 1)
+        # e_entry (offset 24) and e_flags (offset 48) remain zero.
+        struct.pack_into('<Q', output_header, 32, table_offset)
+        # e_shoff at 40 remains zero: no section header table.
+        struct.pack_into('<HHHHHH', output_header, 52,
+                         ELF_HEADER_BYTES, PROGRAM.size, program_count, 0, 0, 0)
+
+        output_table = bytearray(program_count * PROGRAM.size)
+        for index, fragment in enumerate(fragments):
+            row = PROGRAM.pack(
+                1,                          # PT_LOAD
+                0,                          # p_flags is zero
+                fragment['offset'],
+                fragment['start'],
+                0,                          # p_paddr is zero
+                fragment['filesz'],
+                fragment['end'] - fragment['start'],
+                output_align,
+            )
+            row_offset = index * PROGRAM.size
+            output_table[row_offset:row_offset + PROGRAM.size] = row
+
+        source_page_digests = {}
+        os.makedirs(parent, exist_ok=True)
+        output_fd, temporary_path = tempfile.mkstemp(
+            prefix='.core-release-', suffix='.tmp', dir=parent)
+        try:
+            os.fchmod(output_fd, 0o644)
+            os.ftruncate(output_fd, artifact_size)
+            _write_all(output_fd, bytes(output_header), 0)
+            _write_all(output_fd, bytes(output_table), table_offset)
+
+            # One streaming pass over each deduplicated allowed source extent.
+            # Forbidden ranges are absent from this read plan.
+            for payload in canonical_payloads:
+                current = payload['start']
+                payload_end = payload['end']
+                while current < payload_end:
+                    chunk_size = min(RELEASE_IO_CHUNK, payload_end - current)
+                    data = _read_exact(source_fd, chunk_size, current, read_at)
+                    destination_offset = payload['dest_offset'] + (current - payload['start'])
+                    _write_all(output_fd, data, destination_offset)
+
+                    if page_aligned_plan and len(data) % PAGE_SIZE == 0:
+                        for page_offset in range(0, len(data), PAGE_SIZE):
+                            page = data[page_offset:page_offset + PAGE_SIZE]
+                            source_page_digests[current + page_offset] = (
+                                hashlib.sha256(page).hexdigest())
+
+                    for atom in payload['atoms']:
+                        atom_hasher = atom['hasher']
+                        if atom_hasher is None:
+                            continue
+                        atom_start = atom['source_start']
+                        atom_end = atom['source_end']
+                        if atom_end <= current:
+                            continue
+                        if atom_start >= current + len(data):
+                            break
+                        overlap_start = max(atom_start, current)
+                        overlap_end = min(atom_end, current + len(data))
+                        atom_hasher.update(
+                            data[overlap_start - current:overlap_end - current])
+
+                    current += len(data)
+
+                for atom in payload['atoms']:
+                    if atom['hasher'] is not None:
+                        atom['digest'] = atom['hasher'].hexdigest()
+
+            os.fsync(output_fd)
+            os.close(output_fd)
+            output_fd = -1
+
+            # Atomic publication.  The old destination remains untouched until
+            # this replace; the temporary file is removed on every earlier error.
+            os.replace(temporary_path, destination_path)
+            temporary_path = None
+            _fsync_directory(parent)
+        except BaseException:
+            if output_fd >= 0:
+                os.close(output_fd)
+                output_fd = -1
+            if temporary_path is not None:
+                try:
+                    os.unlink(temporary_path)
+                except FileNotFoundError:
+                    pass
+            raise
+    finally:
+        os.close(source_fd)
+
+    mapped_receipt = [list(interval) for interval in _merge_intervals(
+        (fragment['start'], fragment['end']) for fragment in fragments)]
+    missing_receipt = [list(interval) for interval in _merge_intervals(
+        (fragment['start'], fragment['end'])
+        for fragment in fragments if fragment['filesz'] == 0)]
+    blocked_receipt = [list(interval) for interval in blocked_union]
+
+    if page_aligned_plan:
+        # Flat alternating [virtual_page, sha256] keeps the worst-case receipt
+        # small enough for the bounded tracemalloc requirement.
+        page_evidence = []
+        for atom in evidence_atoms:
+            length = atom['end'] - atom['start']
+            for page_index in range(length // PAGE_SIZE):
+                virtual_start = atom['start'] + page_index * PAGE_SIZE
+                source_page = atom['source_start'] + page_index * PAGE_SIZE
+                page_evidence.append(virtual_start)
+                page_evidence.append(source_page_digests[source_page])
+
+        receipt = {
+            'format': RELEASE_FORMAT,
+            'version': RELEASE_VERSION,
+            'machine': source_header['machine'],
+            'page_size': PAGE_SIZE,
+            'header_count': program_count,
+            'mapped': mapped_receipt,
+            'pages': page_evidence,
+            'missing': missing_receipt,
+            'blocked': blocked_receipt,
+        }
+    else:
+        captured_evidence = [
+            [atom['start'], atom['end'], atom['digest']]
+            for atom in sorted(evidence_atoms, key=lambda item: item['start'])
+        ]
+        receipt = {
+            'format': RELEASE_FORMAT,
+            'version': RELEASE_VERSION,
+            'machine': source_header['machine'],
+            'page_size': 1,
+            'header_count': program_count,
+            'mapped': mapped_receipt,
+            'captured': captured_evidence,
+            'missing': missing_receipt,
+            'blocked': blocked_receipt,
+        }
+    return receipt
+
+
+def accept_release(candidate, receipt, *, read_at=None):
+    """Verify a released candidate against a trusted JSON-serializable receipt.
+
+    Returns ``True`` only when the candidate is a strict compliant ELF64 core,
+    has the receipt's machine/mapping/capture coverage and contains exactly the
+    attested bytes.  Equivalent layouts and sparse files are supported.
+    """
+    if read_at is not None and not callable(read_at):
+        raise ValueError('read_at must be callable')
+
+    credential = _coerce_receipt(receipt)
+    machine, expected_mapped, evidence, expected_captured = _validate_receipt(credential)
+
+    candidate_path = os.fspath(candidate)
+    candidate_fd = os.open(candidate_path, os.O_RDONLY)
+    try:
+        candidate_size = os.fstat(candidate_fd).st_size
+        if candidate_size > (1 << 32):
+            raise InvalidCore('candidate logical size exceeds the 4 GiB limit')
+
+        header_bytes = _read_exact(candidate_fd, ELF_HEADER_BYTES, 0, read_at)
+        header = _parse_release_header(header_bytes, candidate_size)
+
+        if header_bytes[7:16] != ZERO_IDENT_TAIL:
+            raise InvalidCore('candidate ELF identification bytes after e_version must be zero')
+        if header['entry'] != 0:
+            raise InvalidCore('candidate e_entry must be zero')
+        if header['flags'] != 0:
+            raise InvalidCore('candidate e_flags must be zero')
+        if (header['shoff'] != 0 or header['shentsize'] != 0 or
+                header['shnum'] != 0 or header['shstrndx'] != 0):
+            raise InvalidCore('candidate must not contain a section header table')
+        if header['machine'] != machine:
+            raise InvalidCore(
+                'evidence mismatch: candidate machine %d does not match receipt machine %d'
+                % (header['machine'], machine))
+
+        table_bytes = _read_exact(
+            candidate_fd, header['phnum'] * PROGRAM.size, header['phoff'], read_at)
+        loads = _parse_release_loads(
+            table_bytes, candidate_size, strict_candidate=True, check_overlap=False)
+
+        table_interval = (header['phoff'], header['table_end'])
+        payload_intervals = []
+        for load in loads:
+            if load.filesz:
+                payload_interval = (load.offset, load.offset + load.filesz)
+                if (_intervals_overlap(payload_interval, (0, ELF_HEADER_BYTES)) or
+                        _intervals_overlap(payload_interval, table_interval)):
+                    raise InvalidCore(
+                        'candidate payload physically overlaps the ELF header or '
+                        'program header table')
+                payload_intervals.append(payload_interval)
+
+        candidate_mapped = _merge_intervals(
+            (load.vaddr, load.vaddr + load.memsz) for load in loads)
+        if candidate_mapped != expected_mapped:
+            raise InvalidCore(
+                'evidence mismatch: virtual mapping coverage differs from receipt')
+
+        captured_segments = [load for load in loads if load.filesz]
+        candidate_captured = _merge_intervals(
+            (load.vaddr, load.vaddr + load.filesz) for load in captured_segments)
+        if candidate_captured != expected_captured:
+            raise InvalidCore(
+                'evidence mismatch: captured coverage differs from receipt')
+
+        # A candidate accepted here must also be readable by the baseline
+        # CoreImage, whose PT_LOAD mappings are non-overlapping.
+        _ensure_loads_nonoverlapping(loads)
+
+        _verify_candidate_bytes(candidate_fd, captured_segments, evidence, read_at)
+
+        allowed_physical = [(0, ELF_HEADER_BYTES), table_interval]
+        allowed_physical.extend(payload_intervals)
+        _scan_candidate_extra_bytes(
+            candidate_fd, candidate_size, allowed_physical, read_at)
+
+        return True
+    finally:
+        os.close(candidate_fd)
